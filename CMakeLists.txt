@@ -30,14 +30,14 @@ if(NOT nlohmann_json_FOUND)
 endif()
 
 add_library(segmentation STATIC
-    src/cocoapi/cocoNote.cpp
+    src/cocoapi/coco_note.cpp
     src/cocoapi/mask.cpp
     src/cocoapi/mask_api.cpp
-    src/DataSet/COCODataSet.cpp
-    src/models/IntermediateLayerGetter.cpp
+    src/dataset/coco_dataset.cpp
+    src/models/intermediate_layer_getter.cpp
     src/models/resnet.cpp
-    src/models/segmentation/DeeplabV3.cpp
-    src/models/segmentation/SegmentationModel.cpp
+    src/models/segmentation/deeplabv3.cpp
+    src/models/segmentation/segmentation_model.cpp
     src/utils/metric_logger.cpp
     src/utils/state_dict.cpp
     src/utils/transforms.cpp)

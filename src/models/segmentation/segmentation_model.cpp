@@ -1,9 +1,9 @@
-#include <models/segmentation/SegmentationModel.h>
+#include <models/segmentation/segmentation_model.h>
 
 #include <stdexcept>
 
 #include <models/resnet.h>
-#include <models/segmentation/DeeplabV3.h>
+#include <models/segmentation/deeplabv3.h>
 #include <utils/state_dict.h>
 
 namespace F = torch::nn::functional;

@@ -1,4 +1,4 @@
-#include <models/IntermediateLayerGetter.h>
+#include <models/intermediate_layer_getter.h>
 
 torch::OrderedDict<std::string, torch::Tensor> IntermediateLayerGetterImpl::forward(torch::Tensor x)
 {

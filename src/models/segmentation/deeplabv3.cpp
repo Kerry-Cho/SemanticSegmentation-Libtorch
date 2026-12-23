@@ -1,4 +1,4 @@
-#include <models/segmentation/DeeplabV3.h>
+#include <models/segmentation/deeplabv3.h>
 
 #include <stdexcept>
 

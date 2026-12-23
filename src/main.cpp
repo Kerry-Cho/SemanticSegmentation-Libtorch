@@ -14,7 +14,7 @@
 #include <opencv2/imgproc.hpp>
 #include <torch/torch.h>
 
-#include <DataSet/COCODataSet.h>
+#include <dataset/coco_dataset.h>
 #include <training.h>
 #include <utils/transforms.h>
 

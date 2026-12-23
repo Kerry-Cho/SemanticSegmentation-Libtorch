@@ -8,7 +8,7 @@ https://blog.kerrycho.com/Image-Segmentation-Libtorch/
 
 DeepLabV3 / FCN with a ResNet-50/101 backbone, trained on MS COCO, written entirely in C++ with LibTorch.
 
-<img alt="Samples" src="Images/Samples.png">
+<img alt="Samples" src="images/samples.png">
 
 # Requirements
 
@@ -134,7 +134,7 @@ Put the file in the working directory or pass it with `--backbone-weights`.
 ```
 include/, src/
  ├─ cocoapi/        COCO annotation parser and mask (polygon / RLE) decoding
- ├─ DataSet/        torch::data dataset producing image / label-map pairs
+ ├─ dataset/        torch::data dataset producing image / label-map pairs
  ├─ models/         ResNet, IntermediateLayerGetter, FCN and DeepLabV3 heads
  ├─ utils/          metrics, image -> tensor transform, state dict loader
  ├─ training.h      train / evaluate loops and the poly LR schedule

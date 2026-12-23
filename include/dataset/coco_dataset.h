@@ -7,7 +7,7 @@
 
 #include <torch/torch.h>
 
-#include "../cocoapi/cocoNote.h"
+#include "../cocoapi/coco_note.h"
 
 struct COCODataSetOptions
 {

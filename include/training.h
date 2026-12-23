@@ -10,7 +10,7 @@
 #include <torch/torch.h>
 
 #include "loss.h"
-#include "models/segmentation/SegmentationModel.h"
+#include "models/segmentation/segmentation_model.h"
 #include "utils/metric_logger.h"
 
 // "poly" learning rate policy used by DeepLab: lr = base_lr * (1 - iter / total_iters) ^ power

@@ -5,7 +5,7 @@
 
 #include <torch/torch.h>
 
-#include "../IntermediateLayerGetter.h"
+#include "../intermediate_layer_getter.h"
 
 enum class Architecture { FCN, DeepLabV3 };
 enum class Backbone { ResNet50, ResNet101 };

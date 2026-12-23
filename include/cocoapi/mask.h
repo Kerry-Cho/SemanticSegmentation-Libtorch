@@ -2,7 +2,7 @@
 
 #include <vector>
 
-#include "cocoNote.h"
+#include "coco_note.h"
 #include "mask_api.h"
 
 namespace coco {
