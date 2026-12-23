@@ -1,20 +1,20 @@
 #pragma once
+
+#include <string>
+#include <unordered_map>
+
 #include <torch/torch.h>
 
-torch::Tensor criterion(
-	std::unordered_map<std::string, torch::Tensor> inputs, torch::Tensor target)
+// Pixel-wise cross entropy over the "out" head, plus the auxiliary head (weight 0.5) when present.
+// Pixels labelled 255 are ignored.
+inline torch::Tensor criterion(const std::unordered_map<std::string, torch::Tensor>& outputs, const torch::Tensor& target)
 {
-	std::map<std::string, torch::Tensor> losses;
+	namespace F = torch::nn::functional;
+	const auto options = F::CrossEntropyFuncOptions().ignore_index(255);
 
-	for (auto loss : inputs)
-	{
-		losses[loss.first] = torch::nll_loss2d(torch::log_softmax(loss.second, 1), target, {}, 1, 255);
-	}
+	torch::Tensor loss = F::cross_entropy(outputs.at("out"), target, options);
+	if (auto aux = outputs.find("aux"); aux != outputs.end())
+		loss = loss + 0.5 * F::cross_entropy(aux->second, target, options);
 
-	if (losses.size() == 1)
-	{
-		return losses["out"];
-	}
-
-	return losses["out"] + 0.5 * losses["aux"];
+	return loss;
 }

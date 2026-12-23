@@ -1,44 +1,22 @@
 #pragma once
-#include "mask_api.h"
-#include <string>
+
 #include <vector>
 
-//reference https://github.com/lsrock1/maskrcnn_benchmark.cpp.git
+#include "coco_note.h"
+#include "mask_api.h"
 
-namespace coco{
-struct RLEstr {
-	RLEstr(std::pair<coco::siz, coco::siz> size_, std::string counts_) : size(size_), counts(counts_) {};
-	RLEstr() :size(std::make_pair(0, 0)), counts("") {};
-	std::pair<coco::siz, coco::siz> size;
-	std::string counts;
-};
-//coco namespace means "from mask_api.h"
-struct RLEs {
-	RLEs(coco::siz n = 0);
-	RLEs(const RLEs& other);
-	RLEs(RLEs&& other);
-	RLEs& operator=(const RLEs& other);
-	RLEs& operator=(RLEs&& other);
-	~RLEs();
-	RLEs();
-	coco::siz operator[](std::string key);
-	std::vector<RLEstr> toString();
-	coco::RLE* _R;
-	coco::siz _n;
+namespace coco {
+
+// Binary mask in row-major (C) order: data[y * width + x] is 1 inside the object.
+struct Mask
+{
+	siz height = 0;
+	siz width = 0;
+	std::vector<byte> data;
 };
 
-struct Masks {
-	Masks(coco::siz h, coco::siz w, coco::siz n);
-	~Masks();
-	coco::byte* _mask;
-	coco::siz _n, _w, _h;
-};
+// Rasterizes an annotation (polygons, uncompressed RLE or compressed RLE)
+// onto a height x width canvas. An annotation without segmentation yields an empty mask.
+Mask annToMask(const Annotation& ann, siz height, siz width);
 
-RLEs _frString(std::vector<RLEs>& rleObjs);
-RLEstr merge(std::vector<RLEstr>& rleObjs, int intersect = 0);
-std::vector<RLEstr> frPoly(std::vector<std::vector<double>>& polygon, int h, int w);
-std::vector<RLEstr> encode(byte* mask, int h, int w, int n);
-coco::Masks decode(RLEstr rleObjs);
-std::vector<int64_t> area(std::vector<RLEstr>& rleObjs);
-std::vector<double> toBbox(std::vector<RLEstr>& rleObjs);
-}
+} // namespace coco
