@@ -61,7 +61,7 @@ FROM ${RUNTIME_IMAGE} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libgomp1 libopencv-core406t64 libopencv-imgproc406t64 \
+        libgomp1 libquadmath0 libopencv-core406t64 libopencv-imgproc406t64 \
         libopencv-imgcodecs406t64 libopencv-highgui406t64 \
     && rm -rf /var/lib/apt/lists/*
 
