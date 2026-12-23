@@ -1,158 +1,101 @@
 #include <models/segmentation/SegmentationModel.h>
-#include <models/segmentation/DeeplabV3.h>
+
+#include <stdexcept>
+
 #include <models/resnet.h>
+#include <models/segmentation/DeeplabV3.h>
+#include <utils/state_dict.h>
 
-SegmentationModelImpl::SegmentationModelImpl()
+namespace F = torch::nn::functional;
+
+namespace {
+
+// Channels of the ResNet-50/101 feature maps the heads are attached to.
+constexpr int64_t kLayer3Channels = 1024;
+constexpr int64_t kLayer4Channels = 2048;
+
+template <typename ResNet>
+IntermediateLayerGetter makeBackbone(const std::string& weights)
 {
-	_aux = false;
+	ResNet resnet;
+	if (!weights.empty())
+		loadStateDict(*resnet, weights);
+	return IntermediateLayerGetter(resnet, std::vector<std::string>{ "layer3", "layer4" });
 }
 
-SegmentationModelImpl::~SegmentationModelImpl()
+torch::Tensor upsample(const torch::Tensor& x, int64_t h, int64_t w)
 {
-
+	return F::interpolate(x, F::InterpolateFuncOptions()
+		.size(std::vector<int64_t>{ h, w }).mode(torch::kBilinear).align_corners(false));
 }
 
-void SegmentationModelImpl::fcn_resnet50(bool pretrained, int64_t num_classes, bool aux)
-{
-	_classifier = _make_FCNHead(2048, num_classes);
+} // namespace
 
-	if (aux != false)
+Architecture parseArchitecture(const std::string& name)
+{
+	if (name == "fcn") return Architecture::FCN;
+	if (name == "deeplabv3") return Architecture::DeepLabV3;
+	throw std::invalid_argument("unknown architecture '" + name + "' (expected fcn or deeplabv3)");
+}
+
+Backbone parseBackbone(const std::string& name)
+{
+	if (name == "resnet50") return Backbone::ResNet50;
+	if (name == "resnet101") return Backbone::ResNet101;
+	throw std::invalid_argument("unknown backbone '" + name + "' (expected resnet50 or resnet101)");
+}
+
+torch::nn::Sequential FCNHead(int64_t in_channels, int64_t num_classes)
+{
+	const int64_t inter_channels = in_channels / 4;
+
+	return torch::nn::Sequential(
+		torch::nn::Conv2d(torch::nn::Conv2dOptions(in_channels, inter_channels, 3).padding(1).bias(false)),
+		torch::nn::BatchNorm2d(inter_channels),
+		torch::nn::ReLU(),
+		torch::nn::Dropout(0.1),
+		torch::nn::Conv2d(torch::nn::Conv2dOptions(inter_channels, num_classes, 1)));
+}
+
+SegmentationModelImpl::SegmentationModelImpl(const SegmentationModelOptions& options)
+{
+	switch (options.backbone)
 	{
-		_aux = aux;
-		_aux_classifier = _make_FCNHead(1024, num_classes);
+	case Backbone::ResNet50:
+		_backbone = makeBackbone<ResNet50>(options.backbone_weights);
+		break;
+	case Backbone::ResNet101:
+		_backbone = makeBackbone<ResNet101>(options.backbone_weights);
+		break;
 	}
-
-	ResNet50 Resnet;
-
-	torch::load(Resnet, "resnet50_Python.pt");
-
-	_backbone = IntermediateLayerGetter(IntermediateLayerGetterImpl(std::move(Resnet), { "layer3","layer4" }));
-
 	register_module("backbone", _backbone);
-	register_module("classifier", _classifier);
-	register_module("aux_classifier", _aux_classifier);
-}
 
-void SegmentationModelImpl::fcn_resnet101(bool pretrained, int64_t num_classes, bool aux)
-{
-	_classifier = _make_FCNHead(2048, num_classes);
-	if (aux != false)
+	switch (options.architecture)
 	{
-		_aux = aux;
-		_aux_classifier = _make_FCNHead(1024, num_classes);
+	case Architecture::FCN:
+		_classifier = FCNHead(kLayer4Channels, options.num_classes);
+		break;
+	case Architecture::DeepLabV3:
+		_classifier = DeepLabHead(kLayer4Channels, options.num_classes);
+		break;
 	}
-
-	ResNet101 Resnet;
-
-	torch::load(Resnet, "resnet101_Python.pt");
-
-	_backbone = IntermediateLayerGetter(IntermediateLayerGetterImpl(std::move(Resnet), { "layer3","layer4" }));
-
-	register_module("backbone", _backbone);
 	register_module("classifier", _classifier);
-	register_module("aux_classifier", _aux_classifier);
-}
 
-void SegmentationModelImpl::deeplabv3_resnet101(bool pretrained, int64_t num_classes, bool aux)
-{
-	int64_t in_channels = 2048;
-	_classifier = torch::nn::Sequential
-	(
-		ASPP(ASPPImpl(2048, { 12,24,36 })),
-		torch::nn::Conv2d(
-			torch::nn::Conv2dOptions(256, 256, 3).padding(1).bias(false)),
-		torch::nn::BatchNorm2d(
-			torch::nn::BatchNormOptions(256).eps(0.001).momentum(0.01)),
-		torch::nn::Functional(torch::relu),
-		torch::nn::Conv2d(
-			torch::nn::Conv2dOptions(256, num_classes, 1))
-	);
-
-	if (aux != false)
-	{
-		_aux = aux;
-		_aux_classifier = _make_FCNHead(1024, num_classes);
-	}
-
-	ResNet101 Resnet;	
-	torch::load(Resnet, "resnet101_Python.pt");
-
-	_backbone = IntermediateLayerGetter(IntermediateLayerGetterImpl(std::move(Resnet), {"layer3","layer4"}));
-
-	register_module("backbone", _backbone);
-	register_module("classifier", _classifier);
-	register_module("aux_classifier", _aux_classifier);
-}
-
-
-void SegmentationModelImpl::deeplabv3_resnet50(bool pretrained, int64_t num_classes, bool aux)
-{
-	int64_t in_channels = 2048;
-	_classifier = torch::nn::Sequential
-	(
-		ASPP(ASPPImpl(2048, { 12,24,36 })),
-		torch::nn::Conv2d(
-			torch::nn::Conv2dOptions(256, 256, 3).padding(1).bias(false)),
-		torch::nn::BatchNorm2d(
-			torch::nn::BatchNormOptions(256).eps(0.001).momentum(0.01)),
-		torch::nn::Functional(torch::relu),
-		torch::nn::Conv2d(
-			torch::nn::Conv2dOptions(256, num_classes, 1))
-	);
-
-	if (aux != false)
-	{
-		_aux = aux;
-		_aux_classifier = _make_FCNHead(1024, num_classes);
-	}
-
-	ResNet50 Resnet;
-
-	torch::load(Resnet, "resnet50_Python.pt");
-
-	_backbone = IntermediateLayerGetter(IntermediateLayerGetterImpl(std::move(Resnet), { "layer3","layer4" }));
-
-	register_module("backbone", _backbone);
-	register_module("classifier", _classifier);
-	register_module("aux_classifier", _aux_classifier);
-}
-
-torch::nn::Sequential SegmentationModelImpl::_make_FCNHead(int64_t in_channels, int64_t channels)
-{
-	int64_t inter_channels_ = in_channels / 4;
-
-	return 	torch::nn::Sequential(
-		torch::nn::Conv2d(
-			torch::nn::Conv2dOptions(in_channels, inter_channels_, 3).padding(1).bias(false)),
-		torch::nn::BatchNorm2d(
-			torch::nn::BatchNormOptions(inter_channels_).eps(0.001).momentum(0.01)),
-		torch::nn::Functional(torch::relu),
-		torch::nn::Functional(torch::dropout, 0.1, true),
-		torch::nn::Conv2d(
-			torch::nn::Conv2dOptions(inter_channels_, channels, 1)));
+	if (options.aux_loss)
+		_aux_classifier = register_module("aux_classifier", FCNHead(kLayer3Channels, options.num_classes));
 }
 
 std::unordered_map<std::string, torch::Tensor> SegmentationModelImpl::forward(torch::Tensor x)
 {
+	const int64_t h = x.size(2), w = x.size(3);
+
+	const auto features = _backbone->forward(x);
+
 	std::unordered_map<std::string, torch::Tensor> result;
+	result.emplace("out", upsample(_classifier->forward(features["layer4"]), h, w));
 
-	int64_t h = x.size(2), w = x.size(3);
-
-	auto feature = _backbone->forward(x);
-
-	x = feature[1];
-
-	x = _classifier->forward(x);
-	x = torch::upsample_bilinear2d(x, { h,w }, false);
-	result.insert(std::make_pair("out", x));
-
-	if (_aux == true)
-	{
-		x = feature[0];
-		x = _aux_classifier->forward(x);
-		x = torch::upsample_bilinear2d(x, { h,w }, false);
-		result.insert(std::make_pair("aux", x));
-	}
+	if (!_aux_classifier.is_empty())
+		result.emplace("aux", upsample(_aux_classifier->forward(features["layer3"]), h, w));
 
 	return result;
 }

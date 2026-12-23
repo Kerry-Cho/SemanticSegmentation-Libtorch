@@ -1,24 +1,29 @@
 #include <models/IntermediateLayerGetter.h>
 
-IntermediateLayerGetterImpl::~IntermediateLayerGetterImpl()
+torch::OrderedDict<std::string, torch::Tensor> IntermediateLayerGetterImpl::forward(torch::Tensor x)
 {
+	torch::OrderedDict<std::string, torch::Tensor> results;
 
-}
+	// torch::nn::Module has no virtual forward(), so dispatch on the layer
+	// types a ResNet stem / body is made of.
+	for (const auto& child : named_children())
+	{
+		const auto& module = child.value();
 
-std::vector<torch::Tensor> IntermediateLayerGetterImpl::forward(torch::Tensor x)
-{
-	std::vector<torch::Tensor> results;
+		if (auto* conv = module->as<torch::nn::Conv2d>())
+			x = conv->forward(x);
+		else if (auto* bn = module->as<torch::nn::BatchNorm2d>())
+			x = bn->forward(x).relu_(); // the stem is conv1 -> bn1 -> relu -> maxpool
+		else if (auto* pool = module->as<torch::nn::MaxPool2d>())
+			x = pool->forward(x);
+		else if (auto* layer = module->as<torch::nn::Sequential>())
+			x = layer->forward(x);
+		else
+			throw std::runtime_error("IntermediateLayerGetter: unsupported layer '" + child.key() + "'");
 
-	x = _module["conv1"]->as<torch::nn::Conv2d>()->forward(x);	
-	x = _module["bn1"]->as<torch::nn::BatchNorm2d>()->forward(x).relu_();
-	x = _module["max_pool1"]->as<torch::nn::Functional>()->forward(x);
+		if (is_return_layer(child.key()))
+			results.insert(child.key(), x);
+	}
 
-	x = _module["layer1"]->as<torch::nn::Sequential>()->forward(x);
-	x = _module["layer2"]->as<torch::nn::Sequential>()->forward(x);
-	x = _module["layer3"]->as<torch::nn::Sequential>()->forward(x);
-	results.push_back(x);
-	x = _module["layer4"]->as<torch::nn::Sequential>()->forward(x);
-	results.push_back(x);
-	
 	return results;
 }

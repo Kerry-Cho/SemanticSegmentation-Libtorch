@@ -1,42 +1,56 @@
 #pragma once
-#include "COCODataSet.h"
-#include "COCODetection.h"
 
-#include <iostream>
-#include <opencv2/opencv.hpp>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <vector>
+
 #include <torch/torch.h>
+
 #include "../cocoapi/cocoNote.h"
 
-bool has_valid_annotation(std::vector<Annotation> anno);
+struct COCODataSetOptions
+{
+	// Path of the annotation file, e.g. <root>/annotations/instances_val2017.json
+	std::filesystem::path annotation_file;
+	// Directory holding the images (annotation files only store file names).
+	std::filesystem::path image_root;
+	// COCO category ids to learn. They are mapped to labels 1..N in this order,
+	// label 0 is the background. See the MS COCO 2017 category list for the ids
+	// (e.g. 17 = cat, 18 = dog).
+	std::vector<int> categories;
+	// Drop images that have no (or only tiny) annotations of the selected categories.
+	bool remove_images_without_annotations = true;
+	// Images and masks are resized to base_size x base_size.
+	int base_size = 480;
+	// Random horizontal flip. Enable for training, disable for validation.
+	bool augment = false;
+};
 
 /*
-annFile  = path of annotation file 
-root	 = Path to image file ,annotation files have a Only image file names 
-cat_list = Category information you want to learn ,  0 is Background, input as numbers
-		   Please refer to MS COCO 2017 category more information for the number..
-remove_images_without_annotations = Whether to delete an image without comments
+Semantic segmentation view of a COCO instances dataset.
 
 Example
-auto val_dataset = COCODataSet(data_dir + "annotations\\instances_val2017.json", data_dir + "val2017", true, { 0,17,18 })
+auto val_dataset = COCODataSet({ root / "annotations/instances_val2017.json", root / "val2017", { 17, 18 } })
 	.map(torch::data::transforms::Stack<>());
-const size_t va_dataset_size = val_dataset.size().value();
 
+get() returns a normalized float image (3 x H x W, RGB) and an int64 label map (H x W).
 */
-class COCODataSet : public torch::data::Dataset<COCODataSet>
+class COCODataSet : public torch::data::datasets::Dataset<COCODataSet>
 {
-private:
-
-	std::vector<torch::Tensor> states, labels;
-	size_t ds_size;
-	torch::data::transforms::Normalize<> normalizeChannels;
 public:
-	COCODataSet(std::string annFile, std::string root, bool remove_images_without_annotations 
-		, std::vector<int> cat_list = std::vector<int>{});
+	explicit COCODataSet(COCODataSetOptions options);
 
 	torch::data::Example<> get(size_t index) override;
 	torch::optional<size_t> size() const override;
 
-	rcnn::data::COCODetection _coco_detection;
-	std::vector<int> _cat_list;
-	std::map<int, int> _cat_idx;
+	// Number of output classes including the background.
+	int64_t num_classes() const { return static_cast<int64_t>(_options.categories.size()) + 1; }
+
+private:
+	COCODataSetOptions _options;
+	// Shared so that copies of the dataset (e.g. per data loader worker) stay cheap.
+	std::shared_ptr<const COCONote> _coco;
+	std::vector<int64_t> _ids;
+	std::map<int, int> _cat_to_label;
 };

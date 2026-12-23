@@ -1,21 +1,48 @@
 name: C/C++ CI
 
-on: 
- push :
-   branches:
-    - master
- pull_request:
-       
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+env:
+  LIBTORCH_VERSION: 2.16.0
+
 jobs:
   build:
+    runs-on: ubuntu-24.04
 
-    runs-on: windows-latest
-    
     steps:
-    - uses: actions/checkout@v2    
-          
-    #- name:  Setup MSBuild
-    #  shell: cmd
-    #  run: |
-    #      call "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x86
-    #      msbuild SemanticSegmentation-Libtorch.sln /p:Platform="x64";Configuration="Release"
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build unzip libopencv-dev nlohmann-json3-dev
+
+      - name: Download LibTorch (CPU)
+        run: |
+          curl -fsSL -o libtorch.zip "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-${LIBTORCH_VERSION}%2Bcpu.zip"
+          unzip -q libtorch.zip -d "$HOME"
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$HOME/libtorch"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Smoke test (train + inference on a generated dataset)
+        run: ctest --test-dir build --output-on-failure
+
+  docker:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build CPU image
+        run: docker compose build train-cpu
+
+      - name: Run
+        run: docker run --rm semseg:cpu --help

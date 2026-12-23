@@ -1,54 +1,44 @@
 #pragma once
 
+#include <vector>
+
 #include <torch/torch.h>
-#include <torch/nn/cloneable.h>
-#include <torch/nn/pimpl.h>
-#include <torch/types.h>
 
-#include <functional>
-#include <utility>
+// DeepLabV3 head (https://arxiv.org/abs/1706.05587), mirroring torchvision's layout.
 
-class ASPPConvImpl : public torch::nn::Cloneable<ASPPConvImpl>
+// 3x3 atrous convolution -> BN -> ReLU
+class ASPPConvImpl : public torch::nn::Module
 {
 public:
-	explicit ASPPConvImpl(int64_t in_channels, int64_t out_channels, int64_t dilation);
-	~ASPPConvImpl();
-
-	void reset() override;
-
-
+	ASPPConvImpl(int64_t in_channels, int64_t out_channels, int64_t dilation);
 
 	torch::Tensor forward(const torch::Tensor& x);
 
 	torch::nn::Conv2d _conv1{ nullptr };
 	torch::nn::BatchNorm2d _bn1{ nullptr };
-	torch::nn::Functional _relu1{ nullptr };
 };
 
 TORCH_MODULE(ASPPConv);
 
-class ASPPPoolingImpl : public torch::nn::Cloneable<ASPPPoolingImpl>
+// Image-level features: global average pool -> 1x1 conv -> BN -> ReLU -> upsample
+class ASPPPoolingImpl : public torch::nn::Module
 {
 public:
-	explicit ASPPPoolingImpl(int64_t in_channels, int64_t out_channels);
-	~ASPPPoolingImpl();
-
-	void reset() override;
+	ASPPPoolingImpl(int64_t in_channels, int64_t out_channels);
 
 	torch::Tensor forward(const torch::Tensor& x);
 
 	torch::nn::Conv2d _conv1{ nullptr };
 	torch::nn::BatchNorm2d _bn1{ nullptr };
-	torch::nn::Functional _relu1{ nullptr };
 };
 
 TORCH_MODULE(ASPPPooling);
 
+// The five parallel ASPP branches.
 class ConvsImpl : public torch::nn::Module
 {
 public:
-	ConvsImpl(int64_t in_channels, int64_t out_channels = 256, std::vector<int64_t>  atrous_rates = { 12,24,36 });
-	~ConvsImpl();
+	explicit ConvsImpl(int64_t in_channels, int64_t out_channels = 256, const std::vector<int64_t>& atrous_rates = { 12, 24, 36 });
 
 	torch::nn::Sequential _conv1{ nullptr };
 	ASPPConv _conv2{ nullptr };
@@ -59,13 +49,13 @@ public:
 
 TORCH_MODULE(Convs);
 
-class ASPPImpl : public torch::nn::Cloneable<ASPPImpl>
+// Atrous Spatial Pyramid Pooling
+class ASPPImpl : public torch::nn::Module
 {
 public:
-	explicit ASPPImpl(int64_t in_channels, std::vector<int64_t>  atrous_rates = { 12,24,36 });
-	~ASPPImpl();
+	static constexpr int64_t kOutChannels = 256;
 
-	void reset() override;
+	explicit ASPPImpl(int64_t in_channels, const std::vector<int64_t>& atrous_rates = { 12, 24, 36 });
 
 	torch::Tensor forward(const torch::Tensor& x);
 
@@ -75,4 +65,5 @@ public:
 
 TORCH_MODULE(ASPP);
 
-
+// ASPP -> 3x3 conv -> BN -> ReLU -> 1x1 conv
+torch::nn::Sequential DeepLabHead(int64_t in_channels, int64_t num_classes);

@@ -1,214 +1,108 @@
 ﻿#include <DataSet/COCODataSet.h>
+
+#include <algorithm>
+#include <random>
+#include <stdexcept>
+
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+
 #include <cocoapi/mask.h>
-#include <utills/transforms.h>
-#include <random> 
+#include <utils/transforms.h>
 
-std::random_device rd;
-std::mt19937 mersenne(rd());
-std::uniform_int_distribution<> die(1, 10);
+namespace {
 
+// Images whose selected objects cover less than this many pixels are skipped.
+constexpr double kMinAnnotatedArea = 1000;
 
-bool has_valid_annotation(std::vector<Annotation> anno) 
+bool flipCoin()
 {
-	if (anno.size() == 0)
-		return false;
-
-	int64_t sum = 0;
-	for (auto ann = anno.begin(); ann != anno.end(); ann++)
-		sum += ann->_area;
-
-	return sum > 1000;
+	// get() may be called from several data loader workers at once.
+	thread_local std::mt19937 rng{ std::random_device{}() };
+	return std::bernoulli_distribution(0.5)(rng);
 }
 
-COCODataSet::COCODataSet(std::string annFile, std::string root, bool remove_images_without_annotations,
-	std::vector<int> cat_list)
-	:_coco_detection(root, annFile), _cat_list(cat_list), normalizeChannels({ 0.485, 0.456, 0.406 }, { 0.229, 0.224, 0.225 })
+} // namespace
+
+COCODataSet::COCODataSet(COCODataSetOptions options)
+	: _options(std::move(options)), _coco(std::make_shared<const COCONote>(_options.annotation_file))
 {
-	int i = 0;
-	for (int i = 0; i < _cat_list.size(); i++)
+	if (_options.categories.empty())
+		throw std::invalid_argument("COCODataSet: at least one category id is required");
+
+	for (size_t i = 0; i < _options.categories.size(); ++i)
 	{
-		_cat_idx.insert(std::make_pair(_cat_list[i], i));
+		const int cat_id = _options.categories[i];
+		if (!_coco->cats.count(cat_id))
+			throw std::invalid_argument("COCODataSet: unknown category id " + std::to_string(cat_id));
+		_cat_to_label.emplace(cat_id, static_cast<int>(i) + 1);
 	}
 
-	std::sort(_coco_detection._ids.begin(), _coco_detection._ids.end());
-
-	if (remove_images_without_annotations)
+	for (int64_t img_id : _coco->GetImgIds()) // already sorted by id
 	{
-		std::vector<int> ids;
-		for (auto& i : _coco_detection._ids)
+		if (_options.remove_images_without_annotations)
 		{
-			auto ann_ids = _coco_detection._coco.GetAnnIds(std::vector<int> {i});
-			std::vector<Annotation> anno = _coco_detection._coco.LoadAnns(ann_ids);
-
-			for (auto ann = anno.begin(); ann != anno.end();)
-			{
-				if (std::find(cat_list.begin(), cat_list.end(), ann->_category_id) == cat_list.end())
-				{
-					anno.erase(ann);
-				}
-				else
-				{
-					ann++;
-				}
-			}
-
-			if (has_valid_annotation(anno))
-				ids.push_back(i);
-		}
-		_coco_detection._ids = ids;
-	}
-}
-
-std::vector<coco::RLE> _frString(std::vector<coco::RLE>& rleObjs)
-{
-	size_t n = rleObjs.size();
-	std::vector<coco::RLE>  R = std::vector<coco::RLE>(n);
-	for (size_t i = 0; i < n; ++i)
-		coco::rleFrString(&R[i], (char*)rleObjs[i].cnts, rleObjs[i].h, rleObjs[i].w);
-
-	return R;
-}
-
-torch::data::Example<> COCODataSet::get(size_t idx)
-{
-	auto coco_data = _coco_detection.get(idx);
-	cv::Mat img = coco_data.data;
-	
-	//Get Annotation informationand delete the information except the category I want to learn.
-	std::vector<Annotation> anno = coco_data.target;
-	for (auto ann = anno.begin(); ann != anno.end();) 
-	{
-		if (std::find(_cat_list.begin(), _cat_list.end(), ann->_category_id) == _cat_list.end())
-		{
-			anno.erase(ann);
-		}
-		else
-		{
-			ann++;
-		}
-	}
-
-	// Annotation information is in Polygon type data type.
-	// Loop that converts type into matrix structure of H* W type.
-	// In the Matrix information, the corresponding category area has a value of 1, The rest are filled with values ​​of zero
-	// The polygon information in the COCO DataSet x1,y1,x2,y2,x3,y3,xn,yn 	Type is of type Double Array..
-	std::vector<int> cats;
-	std::vector<std::vector<std::vector<double>>> polys;
-	for (auto& obj : anno)
-	{
-		polys.push_back(obj._segmentation);
-		cats.push_back(_cat_idx[obj._category_id]);
-	}
-
-	std::vector<torch::Tensor>  mask_tensors;
-
-	//The input size of the image and mask is the Base Size for changing to 480..
-	int base_size = 480;
-
-	//Polygon To Mask Tensors
-	for (int k= 0; k< polys.size(); k++)
-	{
-		// continue if the size of Polygon is 0
-		if (polys[k].size() == 0) continue;
-
-		// Resize Polygon after comparing scale between current loaded image and Base.
-		transforms::polygon::Resize((double)base_size / (double)img.cols, (double)base_size / (double)img.rows, polys[k]);
-
-		// Convert Polygon information to data type used by coco API to use coco API
-		// Return mask information.
-		auto frPoly = coco::frPoly(polys[k], base_size, base_size);
-
-		coco::RLEs Rs(1);
-
-		coco::rleFrString(Rs._R, (char*)frPoly[0].counts.c_str(), std::get<0>(frPoly[0].size), std::get<1>(frPoly[0].size));
-		coco::siz h = Rs._R[0].h, w = Rs._R[0].w, n = Rs._n;
-		coco::Masks masks = coco::Masks(base_size, base_size, 1);
-
-		coco::rleDecode(Rs._R, masks._mask, n);
-
-		int shape = h * w * n;
-		torch::Tensor mask_tensor = torch::empty({ shape });
-
-		// Mask is 1 for category, 0 if not, so multiply by category ID to 2
-		// non-area is filled with zeros
-		float* data1 = mask_tensor.data_ptr<float>();
-		for (size_t i = 0; i < shape; ++i) {
-			data1[i] = static_cast<float>(masks._mask[i] * cats[k]);
-		}
-
-		// After mapping Mask_tensor to Category, change it to the same matrix form between images
-		// h * w
-		mask_tensor = mask_tensor.reshape({ static_cast<int64_t>(n),static_cast<int64_t>(w),
-			static_cast<int64_t>(h) }).permute({ 2, 1, 0 }).squeeze(2);//fortran order h, w, n
-
-		mask_tensors.push_back(mask_tensor);
-	}
-	
-	// mask_tensors changes the Vector to a Tensor Type.
-	// converted to n * h * w
-	auto mask_tensor = torch::stack(mask_tensors);
-
-	// will merge the Tensors of the form n * h * w into one
-	// example 4 * h * w-> h * w;
-	// Get only the Max value, not the value of the same area.
-	// i.e. combine different category masks into one.
-	torch::Tensor target, _;
-	std::tie(target, _) = torch::max(mask_tensor, 0);	
-
-	// Resizng the currently loaded image.
-	cv::resize(img, img, cv::Size(base_size, base_size));
-
-	// If the random value is a multiple of 2, Horizental Flip is performed on the image and the target.
-	if (die(mersenne) % 2 == 0)
-	{
-		target = target.flip({ 1 });
-		cv::flip(img, img, 1);
-	}
-
-	torch::Tensor img_tensor = torch::from_blob(img.data, { img.rows, img.cols, 3 }, torch::kByte);
-	img_tensor = img_tensor.permute({ 2, 0, 1 });
-
-	img_tensor = normalizeChannels(img_tensor);
-
-	// The code is Debug code to check whether Tensor and Tensor are properly input.
-#if 0 // Debug Data Inputs
-	std::cout << img_tensor.sizes() << std::endl;
-	std::cout << target.sizes() << std::endl;
-
-	cv::Mat bin_mask = cv::Mat::eye(target.size(0), target.size(1), CV_8UC1);
-	target = target.clamp(0, 255).to(torch::kU8);
-	target = target.to(torch::kCPU);
-	std::memcpy(bin_mask.data, target.data_ptr(), sizeof(torch::kU8) * target.numel());
-
-	uchar* data_ptr = (uchar*)bin_mask.data;
-
-	for (int y = 0; y < bin_mask.rows; y++)
-	{
-		for (int x = 0; x < bin_mask.cols; x++)
-		{
-			if (data_ptr[y * bin_mask.cols + x] == 0)
-			{
+			double area = 0;
+			for (const auto& ann : _coco->LoadAnns(_coco->GetAnnIds({ img_id }, _options.categories)))
+				area += ann.area;
+			if (area <= kMinAnnotatedArea)
 				continue;
-			}
-			else
-			{
-				data_ptr[y * bin_mask.cols + x]  = 255;
-			}
+		}
+		_ids.push_back(img_id);
+	}
+}
+
+torch::data::Example<> COCODataSet::get(size_t index)
+{
+	const int64_t img_id = _ids.at(index);
+	const Image& info = _coco->imgs.at(img_id);
+
+	const auto path = _options.image_root / info.file_name;
+	cv::Mat img = cv::imread(path.string(), cv::IMREAD_COLOR);
+	if (img.empty())
+		throw std::runtime_error("cannot read image: " + path.string());
+
+	// Build the label map at the original resolution: 0 is the background and
+	// every pixel of a selected object gets the label of its category.
+	// Where objects overlap the larger label wins.
+	cv::Mat label = cv::Mat::zeros(img.rows, img.cols, CV_8UC1);
+	for (const auto& ann : _coco->LoadAnns(_coco->GetAnnIds({ img_id }, _options.categories)))
+	{
+		const coco::Mask mask = coco::annToMask(ann, img.rows, img.cols);
+		if (mask.data.empty())
+			continue;
+		if (static_cast<int>(mask.height) != img.rows || static_cast<int>(mask.width) != img.cols)
+			throw std::runtime_error("annotation " + std::to_string(ann.id) + " does not match the size of " + path.string());
+
+		const auto value = static_cast<uchar>(_cat_to_label.at(ann.category_id));
+		for (int y = 0; y < label.rows; ++y)
+		{
+			uchar* row = label.ptr<uchar>(y);
+			const coco::byte* mask_row = mask.data.data() + static_cast<size_t>(y) * mask.width;
+			for (int x = 0; x < label.cols; ++x)
+				if (mask_row[x])
+					row[x] = std::max(row[x], value);
 		}
 	}
 
-	cv::imshow("Image", bin_mask);
-	cv::imshow("Image2", img);
-	cv::waitKey(0);
-#endif
+	// Labels must not be interpolated, so the mask is resized with nearest neighbour.
+	const cv::Size size(_options.base_size, _options.base_size);
+	cv::resize(img, img, size, 0, 0, cv::INTER_LINEAR);
+	cv::resize(label, label, size, 0, 0, cv::INTER_NEAREST);
 
-	// Return image and Tensor in Tuple.
-	return { img_tensor.clone(), target.clone() };
+	if (_options.augment && flipCoin())
+	{
+		cv::flip(img, img, 1);
+		cv::flip(label, label, 1);
+	}
+
+	torch::Tensor target = torch::from_blob(label.data, { label.rows, label.cols }, torch::kByte).to(torch::kLong);
+
+	// to() above and imageToTensor() both copy, so the tensors outlive the cv::Mat buffers.
+	return { transforms::imageToTensor(img), target };
 }
 
-
-torch::optional<size_t>  COCODataSet::size() const
+torch::optional<size_t> COCODataSet::size() const
 {
-	return _coco_detection.size();
+	return _ids.size();
 }
-

@@ -1,437 +1,208 @@
 #include <cocoapi/cocoNote.h>
-#include <cocoapi/mask.h>
-#include <fstream>
-#include <cassert>
+
 #include <algorithm>
+#include <chrono>
+#include <fstream>
 #include <iostream>
-#include <ctime>
+#include <stdexcept>
 
-#ifndef WIN32
-	#include <experimental/filesystem>
-#else
-	#include <filesystem>
-#endif
+#include <nlohmann/json.hpp>
 
-using namespace Poco::JSON;
+using nlohmann::json;
 
-#ifndef WIN32
-	namespace fs = std::experimental::filesystem;
-#else
-	namespace fs = std::filesystem;
-#endif
+namespace {
 
-Annotation::Annotation(const Object* j)
+template <typename T>
+bool contains(const std::vector<T>& values, const T& value)
 {
-	_id = j->get("id").convert<int64_t>();
-	_image_id = j->get("image_id").convert<int>();
-	_category_id = j->get("category_id").convert<int>();
-	_area = j->get("area").convert<double>();
-	_iscrowd = j->get("iscrowd").convert<bool>();
-	if(!j->get("segmentation").isEmpty() &&  !j->get("segmentation").isArray())
-	{
-		Object::Ptr o = j->get("segmentation").extract<Object::Ptr>();
+	return std::find(values.begin(), values.end(), value) != values.end();
+}
 
-		if(o->get("counts").isArray())
-		{//uncompressed rle
+Annotation parseAnnotation(const json& j)
+{
+	Annotation ann;
+	ann.id = j.at("id").get<int64_t>();
+	ann.image_id = j.at("image_id").get<int64_t>();
+	ann.category_id = j.at("category_id").get<int>();
+	ann.area = j.value("area", 0.0);
+	ann.iscrowd = j.value("iscrowd", 0) != 0;
 
-			Array::Ptr a = o->get("counts").extract<Array::Ptr>();
+	if (auto bbox = j.find("bbox"); bbox != j.end())
+		ann.bbox = bbox->get<std::vector<double>>();
 
-			for (int i = 0; i < a->size(); i++)
-			{
-				_counts.push_back(a->get(i).convert<int>());
-			}
+	auto seg = j.find("segmentation");
+	if (seg == j.end() || seg->is_null())
+		return ann;
 
-			Array::Ptr s = o->get("size").extract<Array::Ptr>();
-			_size = std::make_pair(s->get(0).convert<int>(), s->get(1).convert<int>());
-		}
-		else if(o->get("counts").isString())
-		{//compressed rle
-			_compressed_rle = o->get("counts").convert<std::string>();
-			Array::Ptr s = o->get("size").extract<Array::Ptr>();
-			_size = std::make_pair(s->get(0).convert<int>(), s->get(1).convert<int>());
-		}
+	if (seg->is_array())
+	{ // polygons
+		ann.segmentation = seg->get<std::vector<std::vector<double>>>();
+	}
+	else if (seg->is_object())
+	{ // RLE
+		const auto size = seg->at("size").get<std::vector<int>>();
+		if (size.size() != 2)
+			throw std::runtime_error("annotation " + std::to_string(ann.id) + ": RLE size must be [height, width]");
+		ann.size = { size[0], size[1] };
+
+		const auto& counts = seg->at("counts");
+		if (counts.is_array())
+			ann.counts = counts.get<std::vector<uint32_t>>();
+		else if (counts.is_string())
+			ann.compressed_rle = counts.get<std::string>();
 		else
-		{
-			assert(false);
-		}
+			throw std::runtime_error("annotation " + std::to_string(ann.id) + ": unsupported RLE counts type");
 	}
-	else if(j->get("segmentation").isArray())
+	else
 	{
-		Array::Ptr a = j->get("segmentation").extract<Array::Ptr>();
-
-		for(int i = 0; i < a->size(); i++)
-		{
-			Array::Ptr coord = a->get(i).extract<Array::Ptr>();
-			std::vector<double> tmp;
-			for (int c = 0; c<coord->size(); c++)
-			{
-				tmp.push_back(coord->get(c).convert<double>());
-			}
-		  _segmentation.push_back(tmp);
-		}
+		throw std::runtime_error("annotation " + std::to_string(ann.id) + ": unsupported segmentation type");
 	}
-    else
-	{
-		assert(false);
-	}
-  
-	{
-		Array::Ptr a = j->get("bbox").extract<Array::Ptr>();
 
-		for (int i = 0; i < a->size(); i++)
-		{
-			_bbox.push_back(a->get(i).convert<double>());
-		}
-	}
+	return ann;
 }
 
-Annotation::Annotation(): _id(0), _image_id(0), _category_id(0), _area(0), _iscrowd(0){}
+} // namespace
 
-Annotation::Annotation(const Annotation& obj) :
-	_id(obj._id), _image_id(obj._image_id), _category_id(obj._category_id), _segmentation(obj._segmentation),
-	_counts(obj._counts), _compressed_rle(obj._compressed_rle), _size(obj._size), _area(obj._area), _bbox(obj._bbox),
-	_iscrowd(obj._iscrowd)
+COCONote::COCONote(const std::filesystem::path& annotation_file)
 {
+	Parse(annotation_file);
 }
 
-Image::Image(const Object* j)
+void COCONote::Parse(const std::filesystem::path& annotation_file)
 {
-	_id = j->get("id").convert<int>();
-	_width = j->get("width").convert<int>();
-	_height = j->get("height").convert<int>();
-	_file_name = j->get("file_name").convert<std::string>();
-}
-
-Image::Image(): _id(0), _width(0), _height(0), _file_name("") {}
-
-Categories::Categories(const Object* j)
-{
-	_id = j->get("id").convert<int>();
-	_name = j->get("name").convert<std::string>();
-	_supercategory = j->get("supercategory").convert<std::string>();
-}
-
-Categories::Categories(): _id(0), _name(""), _supercategory("")
-{
-}
-
-COCONote::COCONote(std::string annotation_file)
-{
-  std::cout << "loading annotations into memory...\n";
-  if (!fs::exists(annotation_file))
-  {
-	  std::cout << "The annotation_file does not exist." << std::endl;
-	  std::cout << annotation_file << std::endl;
-	  quick_exit(1);
-  }
-  time_t start = time(0);
-  std::ifstream ifs(annotation_file);
-  
-  Poco::JSON::Parser parser;
-  _cocodataset = parser.parse(ifs).extract<Poco::JSON::Object::Ptr>();
-  //assert(parser.is);
-  Parse();
-  std::cout << "Done : " << difftime(time(0), start) << "s\n";
-}
-
-COCONote::COCONote(){};
-
-COCONote::COCONote(const COCONote& other) 
-	:_anns(other._anns), _imgs(other._imgs), _cats(other._cats), _imgToAnns(other._imgToAnns), _catToImgs(other._catToImgs)
-{
-   _cocodataset = std::move(other._cocodataset);
-}
-
-COCONote::COCONote(COCONote&& other) 
-	:_anns(other._anns), _imgs(other._imgs), _cats(other._cats), _imgToAnns(other._imgToAnns), _catToImgs(other._catToImgs)
-{
-
-	_cocodataset = std::move(other._cocodataset);
-}
-
-COCONote COCONote::operator=(const COCONote& other)
-{
-  if(this != &other){
-    _anns = other._anns;
-    _imgs = other._imgs;
-    _imgToAnns = other._imgToAnns;
-    _catToImgs = other._catToImgs;
-    
-	_cocodataset = std::move(other._cocodataset);
-  }
-  return *this;
-}
-
-COCONote COCONote::operator=(COCONote&& other)
-{
-  if(this != &other){
-    _anns = other._anns;
-    _imgs = other._imgs;
-    _imgToAnns = other._imgToAnns;
-    _catToImgs = other._catToImgs;
-	_cocodataset = std::move(other._cocodataset);
-  }
-  return *this;
-}
-
-void COCONote::Parse(std::string annotation_file)
-{
-	std::cout << "loading annotations into memory...\n";
-	time_t start = time(0);
 	std::ifstream ifs(annotation_file);
+	if (!ifs)
+		throw std::runtime_error("cannot open annotation file: " + annotation_file.string());
 
-	Poco::JSON::Parser parser;
-	_cocodataset = parser.parse(ifs).extract<Poco::JSON::Object::Ptr>();
-	//assert(parser.is);
-	Parse();
-	std::cout << "Done : " << difftime(time(0), start) << "s\n";
+	std::cout << "loading annotations into memory... (" << annotation_file.string() << ")" << std::endl;
+	const auto start = std::chrono::steady_clock::now();
+
+	const json dataset = json::parse(ifs);
+
+	anns.clear();
+	imgs.clear();
+	cats.clear();
+	imgToAnns.clear();
+	catToImgs.clear();
+
+	if (auto it = dataset.find("images"); it != dataset.end())
+	{
+		for (const auto& j : *it)
+		{
+			Image img;
+			img.id = j.at("id").get<int64_t>();
+			img.width = j.at("width").get<int>();
+			img.height = j.at("height").get<int>();
+			img.file_name = j.at("file_name").get<std::string>();
+			imgs.emplace(img.id, std::move(img));
+		}
+	}
+
+	if (auto it = dataset.find("categories"); it != dataset.end())
+	{
+		for (const auto& j : *it)
+		{
+			Category cat;
+			cat.id = j.at("id").get<int>();
+			cat.name = j.at("name").get<std::string>();
+			cat.supercategory = j.value("supercategory", std::string{});
+			cats.emplace(cat.id, std::move(cat));
+		}
+	}
+
+	if (auto it = dataset.find("annotations"); it != dataset.end())
+	{
+		for (const auto& j : *it)
+		{
+			Annotation ann = parseAnnotation(j);
+			imgToAnns[ann.image_id].push_back(ann.id);
+			catToImgs[ann.category_id].push_back(ann.image_id);
+			anns.emplace(ann.id, std::move(ann));
+		}
+	}
+
+	const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+	std::cout << "Done : " << elapsed.count() << "s (" << imgs.size() << " images, " << anns.size()
+		<< " annotations)" << std::endl;
 }
 
-void COCONote::Parse()
+std::vector<int64_t> COCONote::GetAnnIds(const std::vector<int64_t>& imgIds, const std::vector<int>& catIds,
+	const std::vector<double>& areaRng, std::optional<bool> iscrowd) const
 {
-#ifdef _DEBUG
-	std::cout << "Parse...\n";
-#endif
-	if(_cocodataset->has("annotations"))
+	if (!areaRng.empty() && areaRng.size() != 2)
+		throw std::invalid_argument("areaRng must be [min, max]");
+
+	std::vector<int64_t> candidates;
+	if (imgIds.empty())
 	{
-		assert(_cocodataset->get("annotations").isArray());
-
-		Array::Ptr a = _cocodataset->get("annotations").extract<Array::Ptr>();
-
-		for(int i = 0; i < a->size(); i++)
-		{
-			Object::Ptr j = a->get(i).extract<Object::Ptr>();
-
-			if(_imgToAnns.count(j->get("image_id").convert<int>()))
-			{ // if it exists
-				_imgToAnns[j->get("image_id").convert<int>()].emplace_back(j);
-			}
-			else
-			{
-				_imgToAnns[j->get("image_id").convert<int>()] = std::vector<Annotation> {Annotation(j)};
-			}
-			
-			_anns[static_cast<int64_t>(j->get("id").convert<int64_t>())] = Annotation(j);
-		}
-	}
-
-	if(_cocodataset->has("images"))
-	{
-		Array::Ptr a = _cocodataset->get("images").extract<Array::Ptr>();
-
-		for(int i = 0; i < a->size(); i++)
-		{
-			Object::Ptr j = a->get(i).extract<Object::Ptr>();
-			_imgs[j->get("id").convert<int>()] = Image(j);
-		}
-	}
-	
-	if(_cocodataset->has("categories"))
-	{
-	  assert(_cocodataset->get("categories").isArray());
-
-	  Array::Ptr a = _cocodataset->get("categories").extract<Array::Ptr>();
-
-	  for (int i = 0; i < a->size(); i++)
-	  {
-		  Object::Ptr j = a->get(i).extract<Object::Ptr>();
-		  _cats[j->get("id").convert<int>()] = Categories(j);
-	  }
-	}
-	
-	if(_cocodataset->has("categories") && _cocodataset->has("annotations"))
-	{
-		Array::Ptr a = _cocodataset->get("annotations").extract<Array::Ptr>();
-
-		for (int i = 0; i < a->size(); i++)
-		{
-			Object::Ptr j = a->get(i).extract<Object::Ptr>();
-
-			if (_catToImgs.count(j->get("category_id").convert<int>()))
-			{
-				_catToImgs[j->get("category_id").convert<int>()].push_back(j->get("image_id").convert<int>());
-			}
-			else
-			{
-				_catToImgs.insert(
-				{
-					j->get("category_id").convert<int>(), std::vector<int> {j->get("image_id").convert<int>()} }
-				);
-			}
-		}
-	}//ann and cat
-
-#ifdef _DEBUG
-  std::cout << "Parse Complete...\n";
-#endif
-}
-
-std::vector<int64_t> COCONote::GetAnnIds(const std::vector<int> imgIds,
-                           const std::vector<int> catIds, 
-                           const std::vector<float> areaRng, 
-                           Crowd iscrowd)
-{
-	std::vector<int64_t> returnAnns;
-	std::vector<Annotation> tmp_anns;
-
-	if(imgIds.size() == 0 && catIds.size() == 0 && areaRng.size() == 0)
-	{
-		for(auto& ann : _cocodataset->get("annotations"))
-		{
-			tmp_anns.emplace_back(ann.extract<Object::Ptr>());
-		}
+		candidates.reserve(anns.size());
+		for (const auto& [id, ann] : anns)
+			candidates.push_back(id);
 	}
 	else
 	{
-		if(imgIds.size() != 0)
+		for (int64_t imgId : imgIds)
 		{
-			for(auto& imgId : imgIds)
-			{
-				if(_imgToAnns.count(imgId))
-				{//if it exists
-					tmp_anns.insert(tmp_anns.end(), _imgToAnns[imgId].begin(), _imgToAnns[imgId].end());
-				}
-			}
-		}
-		else
-		{
-			for(auto& ann : _cocodataset->get("annotations"))
-			{
-				tmp_anns.emplace_back(ann.extract<Object::Ptr>());
-			}
-		}
-
-		if(catIds.size() != 0)
-		{
-			for(auto it = tmp_anns.begin(); it != tmp_anns.end(); ++it)
-			{
-				if(std::find(catIds.begin(), catIds.end(), it->_category_id) == catIds.end())
-				{
-					it = tmp_anns.erase(it);
-				}
-			}
-		}
-
-		if(areaRng.size() != 0)
-		{
-			for(auto it = tmp_anns.begin(); it != tmp_anns.end(); ++it)
-			{
-				if(it->_area <= areaRng[0] || it->_area >= areaRng[1])
-				{
-					it = tmp_anns.erase(it);
-				}
-			}
+			if (auto it = imgToAnns.find(imgId); it != imgToAnns.end())
+				candidates.insert(candidates.end(), it->second.begin(), it->second.end());
 		}
 	}
 
-	if(iscrowd == none)
+	std::vector<int64_t> result;
+	for (int64_t id : candidates)
 	{
-		for(auto& i : tmp_anns)
-		{
-			returnAnns.push_back(i._id);
-		}
+		const Annotation& ann = anns.at(id);
+		if (!catIds.empty() && !contains(catIds, ann.category_id))
+			continue;
+		if (!areaRng.empty() && (ann.area < areaRng[0] || ann.area > areaRng[1]))
+			continue;
+		if (iscrowd && ann.iscrowd != *iscrowd)
+			continue;
+		result.push_back(id);
 	}
-	else
-	{
-		bool check = (iscrowd == F ? false : true);
-		for(auto& i : tmp_anns)
-		{
-			if(i._iscrowd == check)
-			returnAnns.push_back(i._id);
-		}
-	}
-	return returnAnns;
+	return result;
 }
 
-std::vector<int> COCONote::GetCatIds(const std::vector<std::string> catNms,
-                                 const std::vector<std::string> supNms, 
-                                 const std::vector<int> catIds)
+std::vector<int> COCONote::GetCatIds(const std::vector<std::string>& catNms, const std::vector<std::string>& supNms,
+	const std::vector<int>& catIds) const
 {
-	std::vector<int> returnIds;
-	std::vector<Categories> cats;
-
-	Array::Ptr a = _cocodataset->get("categories").extract<Array::Ptr>();
-
-	for (int i = 0; i < a->size(); i++)
+	std::vector<int> result;
+	for (const auto& [id, cat] : cats)
 	{
-		Object::Ptr j = a->get(i).extract<Object::Ptr>();
-		cats.emplace_back(j);
+		if (!catNms.empty() && !contains(catNms, cat.name))
+			continue;
+		if (!supNms.empty() && !contains(supNms, cat.supercategory))
+			continue;
+		if (!catIds.empty() && !contains(catIds, id))
+			continue;
+		result.push_back(id);
 	}
-
-	if(catNms.size() != 0)
-	{
-		for(auto it = cats.begin(); it != cats.end();)
-		{
-			if (std::find(catNms.begin(), catNms.end(), it->_name) == catNms.end())
-			{
-				it = cats.erase(it);
-			}
-			else
-			{
-				it++;
-			}
-		}
-	}
- 
-	if(supNms.size() != 0)
-	{
-		for(auto it = cats.begin(); it != cats.end();)
-		{
-			if (std::find(supNms.begin(), supNms.end(), it->_supercategory) == supNms.end())
-			{
-				it = cats.erase(it);
-			}
-			else
-			{
-				it++;
-			}
-		}
-	}
- 
-	if(catIds.size() != 0)
-	{
-		for(auto it = cats.begin(); it != cats.end();)
-		{
-			if (std::find(catIds.begin(), catIds.end(), it->_id) == catIds.end())
-			{
-				it = cats.erase(it);
-			}
-			else
-			{
-				it++;
-			}
-		}
-	}
-
-	for(auto& cat: cats)
-	{
-		returnIds.push_back(cat._id);
-	}
- 
-	return returnIds;  
+	return result;
 }
 
-std::vector<Annotation> COCONote::LoadAnns(std::vector<int64_t> ids)
+std::vector<int64_t> COCONote::GetImgIds() const
 {
-	std::vector<Annotation> returnAnns;
-
-	for (auto& id : ids)
-	{
-		returnAnns.push_back(_anns[id]);
-	}
-
-	return returnAnns;
+	std::vector<int64_t> result;
+	result.reserve(imgs.size());
+	for (const auto& [id, img] : imgs)
+		result.push_back(id);
+	return result;
 }
 
-std::vector<Image> COCONote::LoadImgs(std::vector<int> ids)
+std::vector<Annotation> COCONote::LoadAnns(const std::vector<int64_t>& ids) const
 {
-	std::vector<Image> returnImgs;
-
-	for (auto& id : ids)
-	{
-		returnImgs.push_back(_imgs[id]);
-	}
-
-	return returnImgs;
+	std::vector<Annotation> result;
+	result.reserve(ids.size());
+	for (int64_t id : ids)
+		result.push_back(anns.at(id));
+	return result;
 }
 
+std::vector<Image> COCONote::LoadImgs(const std::vector<int64_t>& ids) const
+{
+	std::vector<Image> result;
+	result.reserve(ids.size());
+	for (int64_t id : ids)
+		result.push_back(imgs.at(id));
+	return result;
+}
