@@ -1,0 +1,85 @@
+# 1. Export the ImageNet backbone (once):
+#      docker compose run --rm export-backbone
+# 2. Train (COCO_ROOT points at the folder holding annotations/, train2017/, val2017/):
+#      COCO_ROOT=/data/coco docker compose run --rm train
+# 3. Inference on ./output/input.jpg -> ./output/result.png:
+#      docker compose run --rm inference
+#
+# No NVIDIA GPU? Use the train-cpu / inference-cpu services instead.
+# Settings: BACKBONE, CATEGORIES, EPOCHS, BATCH_SIZE, IMAGE, MODEL (see below).
+
+x-common: &common
+  working_dir: /workspace
+  volumes:
+    - ./weights:/workspace/weights
+    - ./output:/workspace/output
+    - ${COCO_ROOT:-./data/coco}:/data/coco:ro
+
+x-gpu: &gpu
+  <<: *common
+  image: semseg:latest
+  build:
+    context: .
+    target: runtime
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+x-cpu: &cpu
+  <<: *common
+  image: semseg:cpu
+  build:
+    context: .
+    target: runtime
+    args:
+      COMPUTE: cpu
+      BUILD_IMAGE: ubuntu:24.04
+      RUNTIME_IMAGE: ubuntu:24.04
+
+x-train-command: &train-command
+  - train
+  - /data/coco
+  - --backbone=${BACKBONE:-resnet101}
+  - --backbone-weights=weights/${BACKBONE:-resnet101}_Python.pt
+  - --categories=${CATEGORIES:-17,18}
+  - --epochs=${EPOCHS:-15}
+  - --batch-size=${BATCH_SIZE:-2}
+  - --output=output
+
+x-inference-command: &inference-command
+  - inference
+  - ${IMAGE:-output/input.jpg}
+  - ${MODEL:-output/model_final.pt}
+  - --backbone=${BACKBONE:-resnet101}
+  - --categories=${CATEGORIES:-17,18}
+  - --output=output/result.png
+
+services:
+  export-backbone:
+    image: semseg-export:latest
+    build:
+      context: .
+      target: export
+    volumes:
+      - ./weights:/weights
+    command: ["--backbone", "${BACKBONE:-resnet101}"]
+
+  train:
+    <<: *gpu
+    command: *train-command
+
+  inference:
+    <<: *gpu
+    command: *inference-command
+
+  train-cpu:
+    <<: *cpu
+    command: *train-command
+
+  inference-cpu:
+    <<: *cpu
+    command: *inference-command

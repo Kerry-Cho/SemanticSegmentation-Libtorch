@@ -1,4 +1,15 @@
-﻿.vs/
+# build trees
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+.vs/
+.vscode/
 Debug/
 Release/
-build/
+
+# data, weights and results
+*.pt
+/weights/
+/output/
+/data/

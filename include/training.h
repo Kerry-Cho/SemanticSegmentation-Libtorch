@@ -1,97 +1,112 @@
 #pragma once
-#include "DataSet/COCODataSet.h"
-#include "models/segmentation/SegmentationModel.h"
-#include "utills/metric_logger.h"
-#include "loss.h"
+
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
 #include <iostream>
+#include <vector>
 
-using namespace std;
+#include <torch/torch.h>
 
+#include "loss.h"
+#include "models/segmentation/segmentation_model.h"
+#include "utils/metric_logger.h"
 
-template<typename Net, typename DataLoader>
-void train_one_epoch(Net model, torch::Device device,
-	DataLoader& data_loader,
-	torch::optim::Optimizer& optimizer, int64_t max_iter)
+// "poly" learning rate policy used by DeepLab: lr = base_lr * (1 - iter / total_iters) ^ power
+class PolyLR
 {
-	model->train();
-	auto meters = MetricLogger(" ");
-
-	std::map<std::string, torch::Tensor> loss_map;
-	std::chrono::duration<double> data_time, batch_time;
-	int iteration = 0;
-	float eta_seconds;
-	std::string eta_string;
-	int days, hours, minutes;
-	auto end = chrono::system_clock::now();
-	data_time = chrono::system_clock::now() - end;
-
-	for (const auto& batch : *data_loader)
+public:
+	PolyLR(torch::optim::Optimizer& optimizer, int64_t total_iters, double power = 0.9)
+		: _optimizer(optimizer), _total_iters(total_iters), _power(power)
 	{
-		auto data = batch.data;
-		auto targets = batch.target;
+		for (auto& group : _optimizer.param_groups())
+			_base_lrs.push_back(group.options().get_lr());
+	}
 
-		data = data.to(torch::kF32);
-		targets = targets.to(torch::kLong);
+	// Call once after every optimizer step.
+	void step()
+	{
+		++_iter;
+		const double factor = std::pow(1.0 - std::min<double>(_iter, _total_iters) / _total_iters, _power);
 
-		data = data.to(device);
-		targets = targets.to(device);
+		auto& groups = _optimizer.param_groups();
+		for (size_t i = 0; i < groups.size(); ++i)
+			groups[i].options().set_lr(_base_lrs[i] * factor);
+	}
+
+	double lr() const { return _optimizer.param_groups().front().options().get_lr(); }
+
+private:
+	torch::optim::Optimizer& _optimizer;
+	std::vector<double> _base_lrs;
+	int64_t _total_iters;
+	double _power;
+	int64_t _iter = 0;
+};
+
+template <typename DataLoader>
+void train_one_epoch(SegmentationModel& model, const torch::Device& device, DataLoader& data_loader,
+	torch::optim::Optimizer& optimizer, PolyLR& lr_scheduler, int epoch, int64_t iters_per_epoch, int print_freq = 20)
+{
+	using clock = std::chrono::steady_clock;
+	using seconds = std::chrono::duration<double>;
+
+	model->train();
+	MetricLogger meters;
+
+	int64_t iteration = 0;
+	auto end = clock::now();
+
+	for (const auto& batch : data_loader)
+	{
+		const seconds data_time = clock::now() - end;
+
+		const auto data = batch.data.to(device);
+		const auto targets = batch.target.to(device);
 
 		optimizer.zero_grad();
-
-		auto output = model->forward(data);
-
+		const auto output = model->forward(data);
 		auto loss = criterion(output, targets);
-
-		loss_map["loss"] = loss;
-
-		meters.update(loss_map);
-
 		loss.backward();
 		optimizer.step();
+		lr_scheduler.step();
 
-		batch_time = std::chrono::system_clock::now() - end;
-		end = std::chrono::system_clock::now();
-		meters.update(std::map<string, float>{ {"time", static_cast<float>(batch_time.count())}, { "data", static_cast<float>(data_time.count()) }});
-		eta_seconds = meters["time"].global_avg() * (max_iter - iteration);
-		days = eta_seconds / 60 / 60 / 24;
-		hours = eta_seconds / 60 / 60 - days * 24;
-		minutes = eta_seconds / 60 - hours * 60 - days * 24 * 60;
-		eta_string = to_string(days) + " day " + to_string(hours) + " h " + to_string(minutes) + " m";
-		if (iteration % 20 == 0 || iteration == max_iter) {
-			std::cout << "eta: " << eta_string << " "<<"iter: " << iteration << meters;
+		const seconds batch_time = clock::now() - end;
+		end = clock::now();
+		++iteration;
+
+		meters.update("loss", loss.template item<float>());
+		meters.update("time", static_cast<float>(batch_time.count()));
+		meters.update("data", static_cast<float>(data_time.count()));
+
+		if (iteration == 1 || iteration % print_freq == 0 || iteration == iters_per_epoch)
+		{
+			const auto eta = static_cast<int64_t>(meters["time"].global_avg() * (iters_per_epoch - iteration));
+			std::cout << "epoch: " << epoch << "  iter: " << iteration << "/" << iters_per_epoch
+				<< "  eta: " << eta / 3600 << "h " << std::setw(2) << std::setfill('0') << (eta / 60) % 60 << "m "
+				<< std::setw(2) << eta % 60 << "s" << std::setfill(' ')
+				<< "  lr: " << lr_scheduler.lr() << "  " << meters << std::endl;
 		}
 	}
 }
 
-template<typename Net, typename DataLoader>
-void evaluate(Net model, torch::Device device,
-	DataLoader& data_loader,
-	int64_t num_classes)
+template <typename DataLoader>
+void evaluate(SegmentationModel& model, const torch::Device& device, DataLoader& data_loader, int64_t num_classes)
 {
 	model->eval();
-
-	torch::NoGradGuard nograd;
+	torch::NoGradGuard no_grad;
 
 	ConfusionMatrix confmat(num_classes, device);
 
-	for (const auto& batch : *data_loader)
+	for (const auto& batch : data_loader)
 	{
-		auto data = batch.data;
-		auto targets = batch.target;
+		const auto data = batch.data.to(device);
+		const auto targets = batch.target.to(device);
 
-		data = data.to(torch::kF32);
-		targets = targets.to(torch::kLong);
-
-		data = data.to(device);
-		targets = targets.to(device);
-
-		auto output = model->forward(data);
-
-		auto out = output["out"];
-
-		confmat.update(targets.flatten(), out.argmax(1).flatten());
+		const auto output = model->forward(data);
+		confmat.update(targets.flatten(), output.at("out").argmax(1).flatten());
 	}
 
-	std::cout << confmat;
+	std::cout << "test  " << confmat << std::flush;
 }
